@@ -7,10 +7,10 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "report": "tsx --env-file-if-exists=.env scripts/session-report.ts",
     "smoke": "tsx --env-file-if-exists=.env scripts/smoke.ts",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "tsx --test \"lib/**/*.test.ts\"",
-    "report": "tsx --env-file-if-exists=.env scripts/session-report.ts"
+    "test": "tsx --test \"lib/**/*.test.ts\""
   },
   "dependencies": {
     "@anthropic-ai/foundry-sdk": "^1.1.1",

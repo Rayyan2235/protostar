@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "report": "tsx --env-file-if-exists=.env scripts/session-report.ts",
     "smoke": "tsx --env-file-if-exists=.env scripts/smoke.ts",
     "typecheck": "next typegen && tsc --noEmit",
     "test": "tsx --test \"lib/**/*.test.ts\" \"components/**/*.test.ts\" \"components/**/*.test.tsx\" \"app/**/*.test.ts\" \"app/**/*.test.tsx\""

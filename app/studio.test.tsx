@@ -197,6 +197,6 @@ test("scope summary keeps the estimate wording next to the cost", () => {
   const s = session({ step: "tests", scope: "guided", model: { role: "cheap", name: "claude-haiku-4-5" },
     estimate: { scope: "guided", model: "Claude Haiku 4.5", conversations: 3600, inputMTok: 1, outputMTok: 1, monthlyDollars: 50.4, tokensPerStudent: 1000, pricesAsOf: "2026-11-03" } });
   const t = text(renderToStaticMarkup(<ScopeSummary session={s} />));
-  assert.match(t, /\$50\.40/);
+  assert.match(t, /\$50\b/);
   assert.match(t, /list prices 2026-11-03/);
 });

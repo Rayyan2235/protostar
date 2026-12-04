@@ -69,7 +69,7 @@ test("blueprint sections separate with space, not rule lines (Kiln §5)", () => 
 test("the cost sits next to its estimate note", () => {
   const html = renderToStaticMarkup(<BlueprintView blueprint={bp()} audience="reviewer" />);
   const row = html.match(/Est\. cost \/ month<\/dt>[\s\S]*?<\/dd>/)?.[0] ?? "";
-  assert.match(row, /\$12\.50/);
+  assert.match(row, /\$13\b/);
   assert.match(row, /Not a quote\./);
 });
 

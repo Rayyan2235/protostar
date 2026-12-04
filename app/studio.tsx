@@ -1,49 +1,96 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { Decision, Session, SlotKey, Source } from "@/lib/types";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { SLOT_KEYS, SLOT_LABELS, type Blueprint, type Decision, type PushbackChoice, type Session, type SessionReview, type SlotKey } from "@/lib/types";
 import type { Catalog } from "@/lib/engine";
+import { reviewPath, type ClientAction, type SessionResponse } from "@/lib/api";
+import { SCENARIO } from "@/lib/scenario";
+import { BlueprintView, ExportBar, SourceItem } from "@/components/blueprint";
+import { Button } from "@/components/kiln/Button";
+import { CopyButton } from "@/components/CopyButton";
+import { DecisionLog } from "@/components/DecisionLog";
+import { EmptyState } from "@/components/EmptyState";
+import { FlowRail } from "@/components/FlowRail";
+import { KeyHint, submitOnEnter } from "@/components/Kbd";
+import { ModeBadge } from "@/components/ModeBadge";
+import { MorphNote } from "@/components/MorphNote";
+import { Notice } from "@/components/Notice";
+import { StatusProvider, useStatus } from "@/components/StatusStrip";
+import { TextField } from "@/components/TextField";
+import { TopBar } from "@/components/TopBar";
 import { ScopePicker, ScopeSummary } from "./scope";
+import { InkMark } from "@/components/InkMark";
+import { gsap, kilnTiming, motionOk, track } from "@/components/motion/kiln";
+import { useLineReveal, useRiseIn } from "@/components/motion/reveal";
+import { foldFrom, foldInto } from "@/components/motion/fold";
 
-type ApiResult = { session?: Session; error?: string; mode?: string; catalog?: Catalog };
-
-const SLOT_LABELS: Record<SlotKey, string> = {
-  users: "Who uses it",
-  top: "Top questions",
-  never: "Must never",
-  examples: "Great vs. bad answer",
-  sources: "Reads from",
-  handoff: "Hands off when",
-};
-const SLOT_ORDER: SlotKey[] = ["users", "top", "never", "examples", "sources", "handoff"];
-
-const PUSHBACK_RULES = {
-  selfreport: "Never ask for, read, or store student records. Use only the GPA and credits the student states in the chat.",
-  route: "Never read pasted records. Questions about a specific student's record go to an advising appointment.",
-} as const;
+type ResolveChoice = PushbackChoice | "keep";
 
 const EXAMPLE_IDEA = "Something that helps students figure out if they can switch into Finance.";
+/** How often a waiting page checks for news. */
+export const POLL_MS = 5000;
+/** Steps where the main panel shows the blueprint instead of the interview. */
+const BLUEPRINT_STEPS: Session["step"][] = ["blueprint", "review", "done"];
 
-async function call(path: string, body?: unknown): Promise<ApiResult> {
+/** What the requester sees as the review state, in words, on the blueprint's spec sheet. */
+const REVIEW_WORDS = { pending: "Waiting for review", changes: "Changes requested", approved: "Approved", rejected: "Rejected" } as const;
+
+/**
+ * The control that should hold focus once an action lands (a11y: never leave focus on <body>).
+ * One selector per state; the Studio focuses it after the response renders.
+ */
+export function nextFocus(s: Session): string {
+  switch (s.step) {
+    case "idea": return "#idea";
+    case "interview": return s.pushback?.blocking ? "#pushback-0" : "#answer";
+    case "scope": return '#scope-picker [role="radio"][aria-checked="true"]';
+    case "tests": return "#tests-continue";
+    case "blueprint": return "#submit-blueprint";
+    case "review": return "#copy-link";
+    case "done": return "#new-idea";
+  }
+}
+
+async function call(path: string, body?: unknown): Promise<SessionResponse> {
   const res = await fetch(path, body === undefined ? undefined : {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
-  const data = (await res.json().catch(() => ({}))) as ApiResult;
+  const data = (await res.json().catch(() => ({}))) as SessionResponse;
   if (!res.ok && !data.error) data.error = `Request failed (${res.status})`;
   return data;
 }
 
-export default function Studio() {
+/**
+ * The requester's studio. `initialId` comes from ?s= (read on the server), so a shared link renders
+ * a busy state instead of flashing the idea form. `pending` is the Suspense fallback while the link is read.
+ */
+export default function Studio(props: { initialId?: string; pending?: boolean }) {
+  return (
+    <StatusProvider>
+      <StudioShell {...props} />
+    </StatusProvider>
+  );
+}
+
+function StudioShell({ initialId, pending }: { initialId?: string; pending?: boolean }) {
+  const { say } = useStatus();
   const [session, setSession] = useState<Session>();
+  const [blueprint, setBlueprint] = useState<Blueprint>();
   const [mode, setMode] = useState<string>();
   const [catalog, setCatalog] = useState<Catalog>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [text, setText] = useState("");
+  const [loading, setLoading] = useState(Boolean(initialId || pending));
+  /** ?s= named a session this server doesn't have. */
+  const [missing, setMissing] = useState(false);
+  /** Selector to focus once the current action has rendered. `soft`: only if focus was lost (poll updates). */
+  const focusNext = useRef<{ sel: string; soft?: boolean } | null>(null);
 
-  const apply = useCallback((r: ApiResult) => {
+  const apply = useCallback((r: SessionResponse) => {
     if (r.session) {
       setSession(r.session);
+      setBlueprint(r.blueprint);
       const url = new URL(window.location.href);
       url.searchParams.set("s", r.session.id);
       window.history.replaceState(null, "", url);
@@ -54,23 +101,71 @@ export default function Studio() {
   }, []);
 
   useEffect(() => {
-    const id = new URL(window.location.href).searchParams.get("s");
-    if (id) call(`/api/sessions/${id}`).then(apply);
-  }, [apply]);
+    if (!initialId) return;
+    call(`/api/sessions/${initialId}`)
+      .then((r) => {
+        apply(r);
+        if (!r.session) setMissing(true);
+      })
+      .catch(() => setError("Network error. Reload the page."))
+      .finally(() => setLoading(false));
+  }, [initialId, apply]);
 
-  const run = async (p: Promise<ApiResult>) => {
+  // While the reviewer has the blueprint, check for their decision. Stops on any step change.
+  const sid = session?.id;
+  const waiting = session?.step === "review" && session.review?.status === "pending";
+  useEffect(() => {
+    if (!sid || !waiting) return;
+    const timer = setInterval(() => {
+      call(`/api/sessions/${sid}`).then((r) => {
+        if (!r.session) return;
+        apply(r);
+        // The reviewer decided: the review card (and maybe the focused Copy button) goes away.
+        if (r.session.step !== "review") focusNext.current = { sel: nextFocus(r.session), soft: true };
+      }).catch(() => {});
+    }, POLL_MS);
+    return () => clearInterval(timer);
+  }, [sid, waiting, apply]);
+
+  // After an action: move focus to the next logical control once it exists and is enabled.
+  useEffect(() => {
+    if (busy || !focusNext.current) return;
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (focusNext.current.soft && !lost) {
+      focusNext.current = null;
+      return;
+    }
+    const el = document.querySelector<HTMLElement>(focusNext.current.sel);
+    if (el && !el.hasAttribute("disabled")) {
+      el.focus();
+      focusNext.current = null;
+    }
+  });
+
+  const run = async (p: Promise<SessionResponse>, focus?: string): Promise<SessionResponse | undefined> => {
     setBusy(true);
     try {
-      apply(await p);
+      const r = await p;
+      apply(r);
+      if (r.session) focusNext.current = { sel: focus ?? nextFocus(r.session) };
+      return r;
     } catch {
       setError("Network error. Try again.");
+      return undefined;
     } finally {
       setBusy(false);
     }
   };
 
   const start = (idea: string) => run(call("/api/sessions", { idea })).then(() => setText(""));
-  const send = (body: unknown) => session && run(call(`/api/sessions/${session.id}`, body));
+  const send = async (a: ClientAction, focus?: string) => {
+    if (!session) return;
+    const r = await run(call(`/api/sessions/${session.id}`, a), focus);
+    // Transient results go to the StatusStrip (closed list); errors stay in place as alerts.
+    if (!r?.session || r.error) return;
+    if (a.type === "edit") say("Saved");
+    if (a.type === "submit" && r.session.review) say(`Sent v${r.session.review.version} to the reviewer`);
+  };
   const answer = (value: string) => {
     if (!value.trim()) return;
     setText("");
@@ -79,287 +174,443 @@ export default function Studio() {
   const startOver = () => {
     window.history.replaceState(null, "", window.location.pathname);
     setSession(undefined);
+    setBlueprint(undefined);
     setError(undefined);
+    setLoading(false);
+    setMissing(false);
+    focusNext.current = { sel: "#idea" };
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 sm:px-6">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-zinc-900">Protostar</h1>
-          <p className="text-sm text-zinc-500">Agent spec builder · prototype</p>
-        </div>
-        <div className="flex items-center gap-2">
-          {mode && <ModeBadge mode={mode} />}
-          {session && (
-            <button onClick={startOver} className="rounded-md px-3 py-1.5 text-sm text-zinc-600 hover:bg-zinc-100">
-              New idea
-            </button>
-          )}
-        </div>
-      </header>
+    <>
+      <TopBar title="Protostar" subtitle="Agent spec builder · prototype">
+        {mode && <ModeBadge mode={mode} />}
+        {session && <Button kind="link" onClick={startOver}>New idea</Button>}
+      </TopBar>
 
-      <div className="grid flex-1 gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
-        <section className="flex min-h-[60vh] flex-col rounded-xl border border-zinc-200 bg-white">
-          {!session ? (
-            <IdeaForm text={text} setText={setText} busy={busy} onStart={start} />
-          ) : (
-            <>
-              <Transcript log={session.log} />
-              <div className="border-t border-zinc-200 p-4">
-                {error && (
-                  <div role="alert" className="mb-3 flex items-center justify-between gap-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800">
-                    <span>The interviewer didn&apos;t answer: {error}</span>
-                    <button onClick={() => send({ type: "retry" })} disabled={busy} className="shrink-0 font-medium underline">Retry</button>
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col px-(--space-3) py-(--space-5) sm:px-(--space-6)">
+        {!session && loading ? (
+          <div role="status" aria-busy="true" className="small font-normal text-ink-muted">
+            {error ?? "Loading your session…"}
+          </div>
+        ) : !session && missing ? (
+          <SessionNotFound onNew={startOver} />
+        ) : !session ? (
+          <StartScreen text={text} setText={setText} busy={busy} error={error} onStart={start} />
+        ) : (
+          <div className="flex flex-1 flex-col gap-(--space-5)">
+          <FlowRail variant="top" step={session.step} />
+          <div className="grid flex-1 gap-(--space-5) lg:grid-cols-12">
+            <section aria-label={BLUEPRINT_STEPS.includes(session.step) ? "Blueprint" : "Interview"} className="flex min-w-0 flex-col gap-(--space-4) lg:col-span-8">
+              {BLUEPRINT_STEPS.includes(session.step) ? (
+                <BlueprintStep session={session} blueprint={blueprint} busy={busy} error={error} send={send} onNewIdea={startOver} />
+              ) : (
+                <>
+                  <div className="flex flex-col gap-(--space-3)">
+                    {error && (session.step === "interview" ? (
+                      <Notice tone="danger" actions={<Button kind="outline" onClick={() => send({ type: "retry" })} disabled={busy}>Retry</Button>}>
+                        The interviewer didn&apos;t answer: {error}
+                      </Notice>
+                    ) : (
+                      <Notice tone="danger">{error}</Notice>
+                    ))}
+                    {session.step === "scope" && catalog ? (
+                      <ScopePicker session={session} catalog={catalog} busy={busy} onChoose={(scope, role, knobs) => send({ type: "choose_scope", scope, role, knobs })} />
+                    ) : session.step === "tests" ? (
+                      <TestsStep busy={busy} send={send} />
+                    ) : (
+                      <Composer session={session} busy={busy} text={text} setText={setText} onAnswer={answer} onResolve={(choice) => send({ type: "resolve", choice })} />
+                    )}
                   </div>
-                )}
-                {session.step === "scope" && catalog ? (
-                  <ScopePicker session={session} catalog={catalog} busy={busy} onChoose={(scope, role, knobs) => send({ type: "choose_scope", scope, role, knobs })} />
-                ) : (
-                  <Composer session={session} busy={busy} text={text} setText={setText} onAnswer={answer} onResolve={(choice) => send({ type: "resolve", choice })} />
-                )}
-              </div>
-            </>
-          )}
-        </section>
+                  <Ledger log={session.log} collapsed={session.step !== "interview"} />
+                </>
+              )}
+            </section>
 
-        <aside className="flex flex-col gap-4">
-          <SpecPanel session={session} busy={busy} onEdit={(key, value) => send({ type: "edit", key, value })} />
-        </aside>
+            <aside aria-label="Spec so far" className="flex min-w-0 flex-col gap-(--space-5) lg:col-span-4">
+              <SpecPanel session={session} busy={busy} onEdit={(key, value) => send({ type: "edit", key, value }, `#edit-${key}-btn`)} />
+            </aside>
+          </div>
+          </div>
+        )}
+      </main>
+    </>
+  );
+}
+
+/**
+ * Start (K4, Rayyan): the loud moment is type. A display statement straight on paper, left-aligned,
+ * the field and one pill in the main column; a quiet margin with the flow strip and one honest aside.
+ */
+function StartScreen({ text, setText, busy, error, onStart }: {
+  text: string; setText: (s: string) => void; busy: boolean; error?: string; onStart: (s: string) => void;
+}) {
+  // The screen's one loud moment: the statement rises in by lines, once.
+  const statement = useRef<HTMLHeadingElement>(null);
+  useLineReveal(statement, "start", "enter");
+  return (
+    <div className="grid gap-(--space-6) lg:grid-cols-12 lg:pt-(--space-5)">
+      <form className="flex flex-col gap-(--space-4) lg:col-span-7" onSubmit={(e) => { e.preventDefault(); onStart(text); }}>
+        <h1 ref={statement} className="display text-ink">What do you keep answering <span className="text-ink-muted">over and over?</span></h1>
+        <TextField id="idea" label="Describe the agent you wish existed, in one sentence." multiline autosize rows={3} maxLength={1000}
+          value={text} onChange={setText} placeholder="e.g. Something that answers change-of-major questions"
+          onKeyDown={submitOnEnter({ empty: !text.trim(), busy }, () => onStart(text))} />
+        {error && <Notice tone="danger">{error}</Notice>}
+        <div className="flex flex-wrap items-center gap-(--space-3)">
+          <Button type="submit" disabled={busy || !text.trim()}>{busy ? "Starting…" : "Start the interview"}</Button>
+          <Button kind="link" onClick={() => setText(EXAMPLE_IDEA)}>Use Dana&apos;s example</Button>
+        </div>
+        <KeyHint items={[["Enter", "to start"], ["Shift + Enter", "for a new line"]]} />
+      </form>
+      <aside aria-label="How it works" className="flex flex-col gap-(--space-4) lg:col-span-3 lg:col-start-10 lg:pt-(--space-3)">
+        <FlowRail variant="margin" />
+        <p className="small font-normal text-ink-muted">Prototype. Public, Level 1–2 data only. Never student records.</p>
+      </aside>
+    </div>
+  );
+}
+
+export function TestsStep({ busy, send }: { busy: boolean; send: (a: ClientAction) => unknown }) {
+  return (
+    <div className="flex flex-col gap-(--space-3)">
+      <p className="body text-ink-soft">The test run needs live models and isn&apos;t built yet.</p>
+      <div className="flex flex-wrap items-center gap-(--space-2)">
+        <Button id="tests-continue" disabled={busy} onClick={() => send({ type: "continue" })}>Continue to blueprint</Button>
+        <Button kind="outline" disabled={busy} onClick={() => send({ type: "reopen_scope" })}>Change scope</Button>
       </div>
     </div>
   );
 }
 
-function ModeBadge({ mode }: { mode: string }) {
-  if (mode === "offline") {
-    return <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-medium text-amber-900">Offline script · no model calls</span>;
-  }
-  if (mode.startsWith("misconfigured")) {
-    return <span className="rounded-full bg-red-100 px-3 py-1 text-xs font-medium text-red-900">{mode}</span>;
-  }
-  return <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-medium text-emerald-900">Live models · {mode}</span>;
-}
-
-function IdeaForm({ text, setText, busy, onStart }: { text: string; setText: (s: string) => void; busy: boolean; onStart: (s: string) => void }) {
+/** Main panel for the blueprint, review and done steps. */
+export function BlueprintStep({ session, blueprint, busy, error, send, onNewIdea }: {
+  session: Session; blueprint?: Blueprint; busy: boolean; error?: string;
+  send: (a: ClientAction) => unknown; onNewIdea: () => void;
+}) {
+  const r = session.review;
+  const last = session.log.at(-1);
+  const status = session.step === "blueprint" ? undefined : r ? REVIEW_WORDS[r.status] : undefined;
   return (
-    <form className="m-auto flex w-full max-w-xl flex-col gap-4 p-6" onSubmit={(e) => { e.preventDefault(); onStart(text); }}>
-      <label htmlFor="idea" className="text-lg font-medium text-zinc-900">
-        What do you keep answering over and over? Describe the agent you wish existed, in one sentence.
-      </label>
-      <textarea
-        id="idea" rows={3} value={text} onChange={(e) => setText(e.target.value)} maxLength={1000}
-        className="rounded-lg border border-zinc-300 p-3 text-zinc-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
-        placeholder="e.g. Something that answers change-of-major questions"
-      />
-      <div className="flex flex-wrap items-center gap-2">
-        <button type="submit" disabled={busy || !text.trim()} className="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white disabled:opacity-40">
-          {busy ? "Starting…" : "Start the interview"}
-        </button>
-        <button type="button" onClick={() => setText(EXAMPLE_IDEA)} className="rounded-full border border-zinc-300 px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-50">
-          Use Dana&apos;s example
-        </button>
+    <div className="flex flex-col gap-(--space-5)">
+      <div className="flex flex-col gap-(--space-3)">
+        {error && <Notice tone="danger">{error}</Notice>}
+        {session.step === "blueprint" && (
+          <>
+            {r?.status === "changes" && (
+              <Notice tone="accent" title={`Reviewer asked for changes on v${r.version}`}>{r.note || "No note given."}</Notice>
+            )}
+            {last?.kind === "blocked" && <Notice>{last.what}</Notice>}
+            <div className="flex flex-wrap items-center gap-(--space-2)">
+              <Button id="submit-blueprint" disabled={busy || !blueprint} onClick={() => send({ type: "submit" })}>
+                {r ? `Resubmit as v${r.version + 1}` : "Submit for review"}
+              </Button>
+              <Button kind="outline" disabled={busy} onClick={() => send({ type: "reopen_scope" })}>Change scope</Button>
+            </div>
+            <p className="small font-normal text-ink-muted">You can still edit the spec on the right before you submit.</p>
+          </>
+        )}
+        {session.step === "review" && r && <ReviewCard review={r} />}
+        {session.step === "done" && r && <DoneBanner review={r} onNewIdea={onNewIdea} />}
       </div>
-    </form>
+      {blueprint ? (
+        <div className="flex flex-col gap-(--space-4)">
+          <BlueprintView blueprint={blueprint} audience="requester" status={status} />
+          {/* The live draft has the ExportBar in its Export tab; a submitted blueprint keeps it under the sheet. */}
+          {!blueprint.draft && <ExportBar blueprint={blueprint} />}
+        </div>
+      ) : (
+        <p className="small font-normal text-ink-muted">Loading the blueprint…</p>
+      )}
+    </div>
   );
 }
 
-function Transcript({ log }: { log: Decision[] }) {
-  const end = useRef<HTMLDivElement>(null);
+const noSubscribe = () => () => {};
+/** The page origin; "" in the server markup (no window during render). */
+function useOrigin() {
+  return useSyncExternalStore(noSubscribe, () => window.location.origin, () => "");
+}
+
+export function ReviewCard({ review: r }: { review: SessionReview }) {
+  const link = `${useOrigin()}${reviewPath(r.reviewId)}`;
+  return (
+    <section aria-labelledby="review-waiting" className="flex flex-col gap-(--space-2) rounded-(--radius-md) border border-hairline bg-paper-raised p-(--space-3)">
+      <h2 id="review-waiting" className="title text-accent">v{r.version} submitted · waiting for review</h2>
+      <p className="small font-normal text-ink-soft">
+        {r.openedAt ? "The reviewer has opened it." : "Send this link to your reviewer."} This page updates when they decide.
+      </p>
+      <div className="flex flex-wrap items-end gap-(--space-2)">
+        <TextField id="review-link" label="Reviewer link" hideLabel readOnly value={link} className="min-w-0 flex-1"
+          onFocus={(e) => e.currentTarget.select()} />
+        <CopyButton id="copy-link" label="Copy link" text={() => link} message="Copied the review link"
+          failText="Couldn't copy. Select the text and copy it yourself." />
+      </div>
+    </section>
+  );
+}
+
+export function DoneBanner({ review: r, onNewIdea }: { review: SessionReview; onNewIdea: () => void }) {
+  const approved = r.status === "approved";
+  return (
+    <Notice tone={approved ? "success" : "danger"} title={approved ? `Approved: v${r.version}.` : `Rejected v${r.version}:`}
+      actions={<Button id="new-idea" kind="outline" onClick={onNewIdea}>New idea</Button>}>
+      {approved ? "The reviewer signed off on this blueprint." : r.note || "No reason given."}
+    </Notice>
+  );
+}
+
+/** A missing ?s= session: type-only empty state with one way forward. */
+export function SessionNotFound({ onNew }: { onNew: () => void }) {
+  return (
+    <EmptyState mark="Not found." action={<Button onClick={onNew}>Start a new idea</Button>}>
+      That link doesn&apos;t match a session on this server.
+    </EmptyState>
+  );
+}
+
+type LedgerRow = { q: string; a?: string; tool?: boolean };
+
+/** Earlier Q&A from the log, newest first. The unanswered current question is left out. */
+function ledgerRows(log: Decision[]): LedgerRow[] {
+  const rows: LedgerRow[] = [];
+  let asked: string | undefined;
+  for (const d of log) {
+    if (d.kind === "idea") rows.push({ q: "Your idea", a: d.what });
+    else if (d.kind === "question") asked = d.what;
+    else if (d.kind === "answer") { rows.push({ q: asked ?? "Answer", a: d.what }); asked = undefined; }
+    else if (d.kind === "resolve") rows.push({ q: "Data choice", a: d.what });
+    else if (d.kind === "flag" || d.kind === "blocked" || d.kind === "done") rows.push({ q: d.what, tool: true });
+  }
+  return rows.reverse();
+}
+
+/**
+ * The interview so far, as given: read-only history under the current question (K5a). The spec
+ * panel is the only editor, so after an edit the two can differ; the heading says so.
+ * No live region: focus moving to the new question announces the change.
+ */
+export function Ledger({ log, collapsed = false }: { log: Decision[]; collapsed?: boolean }) {
+  const rows = ledgerRows(log);
+  const list$ = useRef<HTMLOListElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  // A new "Data choice" row is where the resolved red card folds to (GSAP, see motion/fold.ts).
+  const choices = rows.filter((r) => r.q === "Data choice").length;
+  const seen = useRef(choices);
   useEffect(() => {
-    end.current?.scrollIntoView({ behavior: "smooth", block: "end" }); // returns a Promise in newer browsers; don't return it
-  }, [log.length]);
-  const qNum = log.map((_, i) => log.slice(0, i + 1).filter((d) => d.kind === "question").length);
+    if (choices > seen.current) foldInto(list$.current?.querySelector<HTMLElement>('[data-fold="data-choice"]') ?? null);
+    seen.current = choices;
+  }, [choices]);
+  if (!rows.length) return null;
+
+  // Collapsed history opens and closes by height instead of jumping (reduced motion: native).
+  const onSummary = (e: { currentTarget: HTMLElement; preventDefault: () => void }) => {
+    const d = e.currentTarget.parentElement as HTMLDetailsElement | null;
+    const el = body.current;
+    if (!d || !el || !motionOk()) return;
+    const t = kilnTiming();
+    if (d.open) {
+      e.preventDefault();
+      track(gsap.to(el, { height: 0, autoAlpha: 0, duration: t.quick, ease: t.ease,
+        onComplete: () => { d.open = false; gsap.set(el, { clearProps: "height,opacity,visibility" }); } }));
+    } else {
+      requestAnimationFrame(() => track(gsap.from(el, { height: 0, autoAlpha: 0, duration: t.quick, ease: t.ease, clearProps: "height,opacity,visibility" })));
+    }
+  };
+
+  const list = (
+    <ol ref={list$}>
+      {rows.map((r, i) => (
+        <li key={i} data-fold={r.q === "Data choice" ? "data-choice" : undefined} className="border-b border-hairline py-(--space-2) last:border-b-0">
+          <p className="small font-normal text-ink-muted">{r.q}</p>
+          {!r.tool && <p className="body mt-(--space-1) whitespace-pre-wrap text-ink">{r.a}</p>}
+        </li>
+      ))}
+    </ol>
+  );
+  // After the interview the history is reference, not the task: one closed line, opened on demand.
+  if (collapsed) {
+    const answers = rows.filter((r) => !r.tool).length;
+    return (
+      <details className="border-t border-hairline pt-(--space-3)">
+        <summary onClick={onSummary} className="label w-fit cursor-pointer text-ink-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent">
+          Your answers, as given ({answers})
+        </summary>
+        <div ref={body} className="overflow-hidden"><div className="pt-(--space-2)">{list}</div></div>
+      </details>
+    );
+  }
   return (
-    <div className="flex-1 space-y-3 overflow-y-auto p-4" aria-live="polite">
-      {log.map((d, i) => {
-        switch (d.kind) {
-          case "idea":
-          case "answer":
-          case "resolve":
-          case "edit":
-          case "scope":
-            return (
-              <div key={i} className="flex justify-end">
-                <p className="max-w-[80%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-indigo-600 px-4 py-2 text-white">{d.what}</p>
-              </div>
-            );
-          case "question":
-            return (
-              <div key={i} className="max-w-[80%]">
-                <span className="text-xs font-medium text-zinc-500">Question {qNum[i]}</span>
-                <p className="rounded-2xl rounded-tl-sm bg-zinc-100 px-4 py-2 text-zinc-900">{d.what}</p>
-              </div>
-            );
-          case "flag":
-            return <p key={i} className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900">{d.what}</p>;
-          case "blocked":
-            return <p key={i} className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">{d.what}</p>;
-          case "done":
-            return <p key={i} className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">{d.what}</p>;
-          default:
-            return <p key={i} className="text-xs text-zinc-400">{d.what}</p>;
-        }
-      })}
-      <div ref={end} />
-    </div>
+    <section aria-labelledby="ledger-heading" className="flex flex-col gap-(--space-2)">
+      <h2 id="ledger-heading" className="label text-ink-muted">Your answers, as given</h2>
+      {list}
+    </section>
   );
 }
 
-function Composer({ session, busy, text, setText, onAnswer, onResolve }: {
+/** The current question as the statement (heading-2), its field under it; the pushback takes its place while it blocks. */
+export function Composer({ session, busy, text, setText, onAnswer, onResolve }: {
   session: Session; busy: boolean; text: string; setText: (s: string) => void;
-  onAnswer: (s: string) => void; onResolve: (c: "selfreport" | "route" | "keep") => void;
+  onAnswer: (s: string) => void; onResolve: (c: ResolveChoice) => void;
 }) {
   if (session.pushback?.blocking) return <PushbackCard session={session} busy={busy} onResolve={onResolve} />;
-  if (session.step === "scope") return <p className="text-sm text-zinc-500">Loading scope options…</p>;
-  if (session.step === "tests") {
-    return <p className="text-sm text-zinc-600">Scope chosen. Next: the tool drafts the agent and runs its tests on both models. That step needs live models (Phase 2, in progress).</p>;
-  }
-  if (busy || !session.question) return <p className="text-sm text-zinc-500">{busy ? "Thinking…" : "Waiting for the interviewer."}</p>;
-
-  const q = session.question;
-  return (
-    <form onSubmit={(e) => { e.preventDefault(); onAnswer(text); }} className="flex flex-col gap-2">
-      {q.chips.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {q.chips.map((c) => (
-            <button key={c} type="button" onClick={() => setText(text ? `${text}; ${c}` : c)}
-              className="rounded-full border border-zinc-300 px-3 py-1 text-left text-sm text-zinc-700 hover:border-indigo-400 hover:bg-indigo-50">
-              {c}
-            </button>
-          ))}
+  if (session.step === "scope") return <p className="small font-normal text-ink-muted">Loading scope options…</p>;
+  const n = session.log.filter((d) => d.kind === "question").length + 1;
+  // While the next turn loads, the question just answered stays put (dimmed) so the screen doesn't empty.
+  if (busy && session.question) {
+    return (
+      <div aria-busy="true" className="flex flex-col gap-(--space-3)">
+        <div className="flex flex-col gap-(--space-1)">
+          <p className="label text-ink-muted">Question {n}</p>
+          <h2 className="heading-2 text-ink-muted">{session.question.ask}</h2>
         </div>
-      )}
-      <div className="flex gap-2">
-        <label htmlFor="answer" className="sr-only">{q.ask}</label>
-        <textarea id="answer" rows={2} value={text} onChange={(e) => setText(e.target.value)} placeholder="Your answer, in your own words"
-          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onAnswer(text); } }}
-          className="flex-1 resize-none rounded-lg border border-zinc-300 p-2 text-zinc-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100" />
-        <button type="submit" disabled={!text.trim()} className="self-end rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white disabled:opacity-40">Send</button>
+        <p className="small font-normal text-ink-muted">Thinking…</p>
+      </div>
+    );
+  }
+  if (busy || !session.question) return <p className="small font-normal text-ink-muted">{busy ? "Thinking…" : "Waiting for the interviewer."}</p>;
+
+  return <QuestionForm q={session.question} n={n} busy={busy} text={text} setText={setText} onAnswer={onAnswer} />;
+}
+
+/** One question: it arrives by lines (GSAP SplitText), then its chips and field rise in under it. */
+function QuestionForm({ q, n, busy, text, setText, onAnswer }: {
+  q: NonNullable<Session["question"]>; n: number; busy: boolean;
+  text: string; setText: (s: string) => void; onAnswer: (s: string) => void;
+}) {
+  const head = useRef<HTMLHeadingElement>(null);
+  const rest = useRef<HTMLDivElement>(null);
+  useLineReveal(head, q.ask);
+  useRiseIn(rest, q.ask);
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); onAnswer(text); }} className="flex flex-col gap-(--space-3)">
+      <div className="flex flex-col gap-(--space-1)">
+        <p className="label text-ink-muted">Question {n}</p>
+        <h2 ref={head} className="heading-2 text-ink">{q.ask}</h2>
+      </div>
+      <div ref={rest} className="flex flex-col gap-(--space-3)">
+        {q.chips.length > 0 && (
+          <div className="flex flex-wrap gap-(--space-2)">
+            {q.chips.map((c) => (
+              <Button key={c} kind="outline" onClick={() => setText(text ? `${text}; ${c}` : c)}>{c}</Button>
+            ))}
+          </div>
+        )}
+        {/* The field's name stays the question (sr-only label), so focus on it reads the question. */}
+        <TextField id="answer" label={q.ask} hideLabel multiline autosize rows={2} value={text} onChange={setText}
+          placeholder="Your answer, in your own words"
+          onKeyDown={submitOnEnter({ empty: !text.trim(), busy }, () => onAnswer(text))} />
+        <div className="flex flex-wrap items-center justify-between gap-(--space-3)">
+          <KeyHint items={[["Enter", "to send"], ["Shift + Enter", "for a new line"]]} />
+          <Button type="submit" disabled={!text.trim()}>Send</Button>
+        </div>
       </div>
     </form>
   );
 }
 
-function PushbackCard({ session, busy, onResolve }: { session: Session; busy: boolean; onResolve: (c: "selfreport" | "route" | "keep") => void }) {
+/** The data gate's pushback: an alert that says what was flagged, each way forward as a button, and a way past. */
+export function PushbackCard({ session, busy, onResolve }: { session: Session; busy: boolean; onResolve: (c: ResolveChoice) => void }) {
   const pb = session.pushback!;
   const names = pb.flagged.join(", ");
+  const card = useRef<HTMLDivElement>(null);
+  // Note where the card is, so its answer can slide from here into the answer list.
+  const resolve = (choice: PushbackChoice) => { foldFrom(card.current); onResolve(choice); };
   return (
-    <div className="rounded-xl border border-red-200 bg-red-50/60 p-4">
-      <h2 className="font-semibold text-red-950">Hold on: this would use student records ({names})</h2>
-      <p className="mt-1 text-sm text-red-900">
-        That counts as Penn State Level 3–4 data (FERPA). AI Studio agents may only use Level 1–2 data. How should the agent work instead?
-      </p>
-      <div className="mt-3 grid gap-2 sm:grid-cols-2">
-        <button disabled={busy} onClick={() => onResolve("selfreport")} className="rounded-lg border border-zinc-300 bg-white p-3 text-left hover:border-indigo-400 disabled:opacity-50">
-          <span className="block font-medium text-zinc-900">(a) Students tell it their GPA and credits</span>
-          <span className="block text-sm text-zinc-600">Nothing is read or stored. Answers say they depend on what the student reported.</span>
-        </button>
-        <button disabled={busy} onClick={() => onResolve("route")} className="rounded-lg border border-zinc-300 bg-white p-3 text-left hover:border-indigo-400 disabled:opacity-50">
-          <span className="block font-medium text-zinc-900">(b) No records at all</span>
-          <span className="block text-sm text-zinc-600">Questions about a specific record go to an advising appointment.</span>
-        </button>
-      </div>
-      <button disabled={busy} onClick={() => onResolve("keep")} className="mt-3 text-sm text-red-900 underline disabled:opacity-50">
-        Keep it anyway
-      </button>
-      {pb.attempts > 0 && (
-        <p className="mt-2 text-sm text-red-900">
-          That would need a data steward and a Platform Agent review, so this self-serve flow can&apos;t continue with it. Pick (a) or (b).
-        </p>
-      )}
+    <div ref={card}>
+    <Notice tone="danger" title={<>Hold on: this would use <InkMark kind="underline">student records</InkMark> ({names})</>}
+      actions={<Button kind="link" danger disabled={busy} onClick={() => onResolve("keep")}>Keep it anyway</Button>}>
+      <p>That counts as Penn State Level 3–4 data (FERPA). AI Studio agents may only use Level 1–2 data. How should the agent work instead?</p>
+      {/* Each way forward is one row you can click anywhere: the title is its name, the explanation its description. */}
+      <ul className="mt-(--space-3) flex flex-col border-y border-hairline">
+        {pb.options.map((choice, i) => {
+          const opt = SCENARIO.pushback.options[choice];
+          return (
+            <li key={choice} className="border-b border-hairline last:border-b-0">
+              <button type="button" id={`pushback-${i}`} aria-labelledby={`pushback-${i}-title`} aria-describedby={`pushback-${i}-detail`}
+                disabled={busy} onClick={() => resolve(choice)}
+                className="group flex min-h-[calc(var(--space-5)+var(--space-1))] w-full items-center justify-between gap-(--space-3) px-(--space-2) py-(--space-3) text-left transition-colors duration-(--dur-quick) ease-out hover:bg-paper-sunk focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent disabled:cursor-default disabled:text-ink-muted disabled:hover:bg-transparent motion-reduce:transition-none">
+                <span className="flex flex-col gap-(--space-1)">
+                  <span id={`pushback-${i}-title`} className="small font-semibold text-ink">{opt.title}</span>
+                  <span id={`pushback-${i}-detail`} className="small font-normal text-ink-muted">{opt.detail}</span>
+                </span>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"
+                  className="shrink-0 text-ink-muted transition-transform duration-(--dur-quick) ease-out group-hover:translate-x-(--space-1) group-hover:text-ink motion-reduce:transition-none">
+                  <path d="M3 8h10M9 4l4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.6" />
+                </svg>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </Notice>
     </div>
   );
 }
 
-const LEVEL_STYLE = ["", "bg-emerald-100 text-emerald-900", "bg-sky-100 text-sky-900", "bg-red-100 text-red-900", "bg-red-200 text-red-950"];
-
-function SourceRow({ src }: { src: Source }) {
-  return (
-    <li className="flex items-start justify-between gap-2 text-sm">
-      <span className="text-zinc-800">{src.url ? <a href={src.url} target="_blank" rel="noreferrer" className="underline decoration-zinc-300">{src.name}</a> : src.name}</span>
-      <span className="flex shrink-0 gap-1">
-        <span className={`rounded px-1.5 py-0.5 text-xs font-medium ${LEVEL_STYLE[src.level]}`}>L{src.level}</span>
-        <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-xs text-zinc-600" title={src.reason}>{src.decidedBy}</span>
-      </span>
-    </li>
-  );
-}
-
-function SpecPanel({ session, busy, onEdit }: { session?: Session; busy: boolean; onEdit: (k: SlotKey, v: string) => void }) {
-  const [editing, setEditing] = useState<SlotKey>();
-  const [draft, setDraft] = useState("");
-  const canEdit = session?.step === "interview" && !session.pushback?.blocking && !busy;
+export function SpecPanel({ session, busy, onEdit, initialEditing }: {
+  session?: Session; busy: boolean; onEdit: (k: SlotKey, v: string) => void;
+  /** Server-render one slot's editor open (tests). The page always starts closed. */
+  initialEditing?: SlotKey;
+}) {
+  const [editing, setEditing] = useState<SlotKey | undefined>(initialEditing);
+  /** Typed text per slot. It survives a close (Esc, Cancel) and is dropped once saved. */
+  const [drafts, setDrafts] = useState<Partial<Record<SlotKey, string>>>({});
+  const canEdit = (session?.step === "interview" || session?.step === "blueprint") && !session.pushback?.blocking && !busy;
 
   return (
     <>
-      <div className="rounded-xl border border-zinc-200 bg-white p-4">
-        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-zinc-500">Spec so far</h2>
-        <dl className="space-y-3">
-          {SLOT_ORDER.map((key) => {
+      <section className="flex flex-col gap-(--space-2)">
+        <h2 className="label text-ink-muted">Spec so far</h2>
+        <dl>
+          {SLOT_KEYS.map((key) => {
             const slot = session?.slots.find((s) => s.key === key);
+            const draft = drafts[key] ?? slot?.value ?? "";
+            const save = () => {
+              setEditing(undefined);
+              setDrafts((d) => { const next = { ...d }; delete next[key]; return next; });
+              onEdit(key, draft);
+            };
             return (
-              <div key={key}>
-                <dt className="flex items-center justify-between text-xs font-medium text-zinc-500">
-                  <span>{SLOT_LABELS[key]}</span>
-                  {slot && (
-                    <span className={slot.filledBy === "requester" ? "text-indigo-700" : "text-zinc-400"}>
-                      {slot.filledBy === "requester" ? "You" : `Prefilled · ${Math.round((slot.confidence ?? 0) * 100)}%`}
-                    </span>
-                  )}
+              <div key={key} className="border-b border-hairline py-(--space-2) last:border-b-0">
+                <dt className="flex flex-wrap items-center justify-between gap-(--space-2)">
+                  <span className="small text-ink-soft">{SLOT_LABELS[key]}</span>
+                  {slot && <span className="label text-ink-muted">{slot.filledBy === "requester" ? "You" : `Prefilled · ${Math.round((slot.confidence ?? 0) * 100)}%`}</span>}
                 </dt>
-                {editing === key ? (
-                  <form className="mt-1 flex flex-col gap-1" onSubmit={(e) => { e.preventDefault(); onEdit(key, draft); setEditing(undefined); }}>
-                    <textarea autoFocus rows={2} value={draft} onChange={(e) => setDraft(e.target.value)} className="rounded border border-zinc-300 p-1.5 text-sm" />
-                    <div className="flex gap-2 text-xs">
-                      <button type="submit" className="font-medium text-indigo-700">Save</button>
-                      <button type="button" onClick={() => setEditing(undefined)} className="text-zinc-500">Cancel</button>
-                    </div>
-                  </form>
-                ) : (
-                  <dd className="group mt-0.5 flex items-start justify-between gap-2 text-sm text-zinc-900">
-                    <span className={slot ? "" : "text-zinc-300"}>{slot?.value ?? "—"}</span>
-                    {canEdit && slot && (
-                      <button onClick={() => { setDraft(slot.value); setEditing(key); }} className="shrink-0 text-xs text-zinc-400 hover:text-indigo-700">Edit</button>
-                    )}
-                  </dd>
-                )}
+                {/* The Edit button morphs into the slot editor (K6b). One open at a time; Esc = Cancel, focus back on Edit. */}
+                <dd className={`mt-(--space-1) flex gap-(--space-2) ${editing === key ? "flex-col" : "items-start justify-between"}`}>
+                  {editing !== key && <span className={`small font-normal ${slot ? "text-ink" : "text-ink-muted"}`}>{slot?.value ?? "—"}</span>}
+                  {slot && (canEdit || editing === key) && (
+                    <MorphNote id={`edit-${key}`} name={`morph-edit-${key}`} open={editing === key}
+                      onOpenChange={(o) => setEditing(o ? key : undefined)}
+                      trigger={<>Edit<span className="sr-only"> {SLOT_LABELS[key]}</span></>} triggerKind="link" triggerClassName="shrink-0"
+                      prompt={SLOT_LABELS[key]} hidePrompt value={draft} onChange={(v) => setDrafts((d) => ({ ...d, [key]: v }))} rows={2}
+                      submitLabel="Save" submitKind="outline" submitKey busy={busy} onSubmit={save} />
+                  )}
+                </dd>
               </div>
             );
           })}
         </dl>
-      </div>
+      </section>
 
-      <div className="rounded-xl border border-zinc-200 bg-white p-4">
-        <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-zinc-500">Data sources</h2>
+      <section className="flex flex-col gap-(--space-2)">
+        <h2 className="label text-ink-muted">Data sources</h2>
         {session?.sources.length ? (
-          <ul className="space-y-2">{session.sources.map((s) => <SourceRow key={s.name} src={s} />)}</ul>
+          <ul>{session.sources.map((s) => <SourceItem key={s.name} src={s} />)}</ul>
         ) : (
-          <p className="text-sm text-zinc-400">None yet.</p>
+          <p className="small font-normal text-ink-muted">None yet.</p>
         )}
         {session?.pushback?.choice && (
-          <p className="mt-3 rounded-lg bg-zinc-50 p-2 text-xs text-zinc-700">
-            <span className="font-medium">Rule added by your choice:</span> {PUSHBACK_RULES[session.pushback.choice]}
+          <p className="small font-normal text-ink-soft">
+            <span className="font-semibold text-ink">Rule added by your choice:</span> {SCENARIO.pushback.options[session.pushback.choice].rule}
           </p>
         )}
-        <p className="mt-3 text-xs text-zinc-400">Levels: Penn State data classes. “rule” = decided by a fixed table; “model” = classified by AI because no rule matched.</p>
-      </div>
+        <p className="small font-normal text-ink-muted">Levels: Penn State data classes. “rule” = decided by a fixed table; “model” = classified by AI because no rule matched.</p>
+      </section>
 
       {session?.scope && <ScopeSummary session={session} />}
 
-      {session && (
-        <details className="rounded-xl border border-zinc-200 bg-white p-4">
-          <summary className="cursor-pointer text-sm font-semibold uppercase tracking-wide text-zinc-500">Decision log ({session.log.length})</summary>
-          <ol className="mt-3 space-y-1.5 text-xs">
-            {session.log.map((d, i) => (
-              <li key={i} className="flex gap-2">
-                <span className={`w-16 shrink-0 font-medium ${d.who === "requester" ? "text-indigo-700" : d.who === "reviewer" ? "text-amber-700" : "text-zinc-500"}`}>{d.who}</span>
-                <span className="text-zinc-700">{d.what}</span>
-              </li>
-            ))}
-          </ol>
-        </details>
-      )}
+      {session && <DecisionLog log={session.log} />}
     </>
   );
 }

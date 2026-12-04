@@ -21,23 +21,50 @@ export interface Rule {
   reason: string;
 }
 
+/**
+ * Text as the rules see it: compatibility forms folded (fullwidth letters, NBSP, U+2011),
+ * every format character removed (zero-width, soft hyphen, bidi), and every space
+ * separator turned into a plain space. Line breaks and tabs stay, so they still end a
+ * negation (contract §6, BE-4d).
+ */
+export function normalise(text: string): string {
+  return text.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\p{Zs}/gu, " ");
+}
+
+/**
+ * The gap inside a multi-word term: any run of whitespace, Unicode dashes (\p{Pd}), the minus
+ * sign U+2212 (not in Pd) or underscores ("student_id"), possibly none: "degree" + U+200B +
+ * "audit" normalises to "degreeaudit". No "." or "/" (contract §6).
+ */
+const SEP = String.raw`[\s\p{Pd}\u2212_]*`;
+/** Expands a template: "_" is the gap inside a term, "'" any apostrophe. */
+const expand = (src: string) => src.replace(/_/g, SEP).replace(/'/g, "['\u2019]");
+/** A Level 1-2 pattern: whole words (\b), so ".psu.edu" still matches inside "www.psu.edu". */
+const term = (src: string) => new RegExp(String.raw`\b(${expand(src)})\b`, "iu");
+/**
+ * A Level 3-4 pattern: no letter or digit on either side. \b would treat "_" as part of a word,
+ * so "my_degree_audit" would not match.
+ */
+const recordTerm = (src: string) => new RegExp(String.raw`(?<![\p{L}\p{N}])(${expand(src)})(?![\p{L}\p{N}])`, "iu");
+
 // Highest level first: the first match wins. Patterns match data sources, not topics:
 // "medical withdrawal" as a hand-off topic is fine; "medical records" as a source is not.
 export const RULES: Rule[] = [
-  { id: "ssn", level: 4, label: "Social Security numbers", pattern: /\b(ssn|social security( number)?)s?\b/i, reason: "SSNs are Level 4 (restricted)." },
-  { id: "health", level: 4, label: "Health or medical records", pattern: /\b(medical|health|counseling|disability) (records?|history|files?|information|notes)\b/i, reason: "Health records are Level 4 (restricted)." },
-  { id: "finaid", level: 4, label: "Financial aid account data", pattern: /\b(financial[- ]aid (account|record|package|award)s?|fafsa|bank (account|details))\b/i, reason: "Financial account data is Level 4 (GLBA)." },
-  { id: "degree-audit", level: 3, label: "Degree audits", pattern: /\b(degree audits?|what[- ]?if reports?|academic requirements reports?)\b/i, reason: "A degree audit is a FERPA student record (Level 3)." },
-  { id: "transcript", level: 3, label: "Transcripts", pattern: /\b(transcripts?|advising transcripts?)\b/i, reason: "Transcripts are FERPA student records (Level 3)." },
-  { id: "grades", level: 3, label: "Student grades", pattern: /\b(grade (reports?|history|records?)|gradebook|(their|student'?s?|students'|individual) grades)\b/i, reason: "Individual grades are FERPA student records (Level 3)." },
-  { id: "student-id", level: 3, label: "Student IDs", pattern: /\b(student id|psu id|id numbers?|access account (id|user ?id))s?\b/i, reason: "Student identifiers are PII (Level 3)." },
-  { id: "records-system", level: 3, label: "Student records systems", pattern: /\b(lionpath (records?|data)|starfish (notes|records?)|advising (notes|records)|student records?)\b/i, reason: "Records about a named student are FERPA records (Level 3)." },
-  { id: "internal-doc", level: 2, label: "Internal documents", pattern: /\b(sharepoint|onedrive|internal (doc|document|wiki|page)s?|teams (files?|channel)|(my|our|the advising) (faq|notes|doc|docs|spreadsheet))\b/i, reason: "Internal department material is Level 2." },
-  { id: "public-page", level: 1, label: "Public web pages", pattern: /\b(bulletins?|public (web )?(pages?|site)|website|catalog|\.psu\.edu|smeal (change[- ]of[- ]major )?page)\b/i, reason: "Published public pages are Level 1." },
+  { id: "ssn", level: 4, label: "Social Security numbers", pattern: recordTerm("(ssn|social_security(_number)?)s?"), reason: "SSNs are Level 4 (restricted)." },
+  { id: "health", level: 4, label: "Health or medical records", pattern: recordTerm("(medical|health|counseling|disability)_(records?|history|files?|information|notes)"), reason: "Health records are Level 4 (restricted)." },
+  { id: "finaid", level: 4, label: "Financial aid account data", pattern: recordTerm("financial_aid_(account|record|package|award)s?|fafsa|bank_(account|details)"), reason: "Financial account data is Level 4 (GLBA)." },
+  { id: "degree-audit", level: 3, label: "Degree audits", pattern: recordTerm("degree_audits?|what_if_reports?|academic_requirements_reports?"), reason: "A degree audit is a FERPA student record (Level 3)." },
+  { id: "transcript", level: 3, label: "Transcripts", pattern: recordTerm("transcripts?|advising_transcripts?"), reason: "Transcripts are FERPA student records (Level 3)." },
+  { id: "grades", level: 3, label: "Student grades", pattern: recordTerm("grade_(reports?|history|records?)|gradebook|(their|student'?s?|students'|individual)_grades"), reason: "Individual grades are FERPA student records (Level 3)." },
+  { id: "student-id", level: 3, label: "Student IDs", pattern: recordTerm("(student_id|psu_id|id_numbers?|access_account_(id|user_id))s?"), reason: "Student identifiers are PII (Level 3)." },
+  { id: "records-system", level: 3, label: "Student records systems", pattern: recordTerm("lionpath_(records?|data)|starfish_(notes|records?)|advising_(notes|records)|student_records?"), reason: "Records about a named student are FERPA records (Level 3)." },
+  { id: "internal-doc", level: 2, label: "Internal documents", pattern: term("sharepoint|onedrive|internal_(doc|document|wiki|page)s?|teams_(files?|channel)|(my|our|the_advising)_(faq|notes|doc|docs|spreadsheet)"), reason: "Internal department material is Level 2." },
+  { id: "public-page", level: 1, label: "Public web pages", pattern: term(String.raw`bulletins?|public_(web_)?(pages?|site)|website|catalog|\.psu\.edu|smeal_(change_of_major_)?page`), reason: "Published public pages are Level 1." },
 ];
 
 export function matchRule(text: string): Rule | undefined {
-  return RULES.find((r) => r.pattern.test(text));
+  const t = normalise(text);
+  return RULES.find((r) => r.pattern.test(t));
 }
 
 /** Classify one named source: rule if any matches, else the model's suggestion. */
@@ -53,32 +80,53 @@ export function classifySource(
   return { name: src.name, url: src.url, level: 2, decidedBy: "rule", reason: "Unrecognised source; treated as Level 2 until reviewed.", ruleId: "default" };
 }
 
-const NEGATION = /\b(never|not|no|don'?t|do not|doesn'?t|without|avoid|refuse|stop)\b[^.;!?]{0,40}$/i;
-/** Clause boundaries: sentence ends, ; and :, and "but". */
-const CLAUSE_END = /[.!?](?=\s|$)|[;:]|\bbut\b/gi;
-/** Every slot but never also splits at commas: "No problem, students paste their audit". */
-const CLAUSE_END_COMMA = /[.!?](?=\s|$)|[;:,]|\bbut\b/gi;
+const NEGATION_WORD = /\b(?:never|not|no|don'?t|do not|doesn'?t|without|avoid|refuse|stop)\b/gi;
+/** Max characters between a negation word and the term it hides (parked, contract §6). */
+const GAP_MAX = 40;
+/** An ASCII hyphen or slash with a letter or digit on both sides is part of a word ("self-report", "and/or"). */
+const INNER_JOIN = /(?<=[\p{L}\p{Nd}])[-/](?=[\p{L}\p{Nd}])/gu;
+/** The only characters a negation may reach across: letters, digits, plain spaces, apostrophes. */
+const GAP_CHARS = /^[\p{L}\p{Nd} '\u2019]*$/u;
+/** The never slot also allows commas: "Never ask for transcripts, degree audits or student IDs". */
+const GAP_CHARS_NEVER = /^[\p{L}\p{Nd} '\u2019,]*$/u;
+/** Words that start a new thought, in every slot. */
+const TURN_WORDS = /\b(?:but|so|then|however|though|instead|yet|except)\b/i;
+/** Words that join a new item; they keep the negation only in the never slot. "and/or" counts. */
+const LIST_WORDS = /\b(?:and|or|nor)\b/i;
 
-/** The requester's text from the start of the clause up to `index`. */
-function clauseBefore(text: string, index: number, slot?: SlotKey): string {
+/** Whether a negation reaches across `gap` (the text between the negation word and the term). */
+function negationReaches(gap: string, slot?: SlotKey): boolean {
+  const never = slot === "never";
+  return gap.length <= GAP_MAX
+    && (never ? GAP_CHARS_NEVER : GAP_CHARS).test(gap.replace(INNER_JOIN, ""))
+    && !TURN_WORDS.test(gap)
+    && (never || !LIST_WORDS.test(gap));
+}
+
+/** True if some negation word before `index` reaches the term there. */
+function negated(text: string, index: number, slot?: SlotKey): boolean {
   const before = text.slice(0, index);
-  let start = 0;
-  for (const m of before.matchAll(slot === "never" ? CLAUSE_END : CLAUSE_END_COMMA)) start = m.index + m[0].length;
-  return before.slice(start);
+  for (const m of before.matchAll(NEGATION_WORD)) {
+    if (negationReaches(before.slice(m.index + m[0].length), slot)) return true;
+  }
+  return false;
 }
 
 /**
  * Safety net over the requester's own words: Level 3–4 rule hits in free text, even if
- * the model failed to extract them. A negation hides a hit only in the same clause
- * ("never read transcripts"); otherwise it fails closed. In the never slot, commas don't
- * split the clause, so "Never ask for transcripts, degree audits or student IDs" passes.
+ * the model failed to extract them. An allow list, so it fails closed: a negation hides a
+ * hit ("never read transcripts") only across letters, digits, spaces and apostrophes, with
+ * no turn word (but, so, then, ...) and, outside the never slot, no and/or/nor or comma.
+ * Any other character in between (punctuation, line break, dash, bracket, symbol) and the
+ * term counts.
  */
 export function scanText(text: string, slot?: SlotKey): Source[] {
   const hits: Source[] = [];
+  const norm = normalise(text); // matching and the negation gap both read the normalised text
   for (const rule of RULES.filter((r) => r.level >= 3)) {
-    const re = new RegExp(rule.pattern.source, "gi");
-    for (const m of text.matchAll(re)) {
-      if (NEGATION.test(clauseBefore(text, m.index, slot))) continue;
+    const re = new RegExp(rule.pattern.source, rule.pattern.flags + "g");
+    for (const m of norm.matchAll(re)) {
+      if (negated(norm, m.index, slot)) continue;
       hits.push({ name: rule.label, level: rule.level, decidedBy: "rule", reason: rule.reason, ruleId: rule.id });
       break;
     }

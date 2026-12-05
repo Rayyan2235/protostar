@@ -18,12 +18,23 @@ test("K8.1 underline: placed from the text (em), not the bottom of the line box"
   assert.doesNotMatch(cls, /\btop-full\b/, "top-full is the line box's bottom: the stroke landed in the next line");
   assert.match(cls, /\btop-\[calc\(50%\+[\d.]+em\)\]/, "top from the middle of the line plus a share of the font size");
   assert.match(cls, /\bh-\[[\d.]+em\]/, "height in em, so it scales with the type");
+  // An absolute <svg> takes its width from the viewBox ratio and ignores `right`: it drew under "studen" only.
+  assert.match(cls, /\bw-full\b/, "explicit full width");
 });
 
 test("K8.2 circle: room grows with the text and is never smaller than the old --space-2 / --space-1", () => {
   const cls = svgClass(renderToStaticMarkup(<InkMark kind="circle">≈ $112</InkMark>));
-  assert.match(cls, /-inset-x-\[max\([\d.]+%,var\(--space-2\)\)\]/);
-  assert.match(cls, /-inset-y-\[max\([\d.]+%,var\(--space-1\)\)\]/);
+  assert.match(cls, /-left-\[max\([\d.]+%,var\(--space-[3-9]\)\)\]/);
+  assert.match(cls, /-top-\[max\([\d.]+%,var\(--space-[2-9]\)\)\]/);
+  // Insets alone don't stretch an <svg>: width and height are the text box plus the room on both sides.
+  assert.match(cls, /\bw-\[calc\(100%\+2\*max\([\d.]+%,var\(--space-[3-9]\)\)\)\]/);
+  assert.match(cls, /\bh-\[calc\(100%\+2\*max\([\d.]+%,var\(--space-[2-9]\)\)\)\]/);
+});
+
+test("K8.2 circle: the room is reserved in layout (margin), so the stroke can't cross a neighbour or an edge", () => {
+  const html = renderToStaticMarkup(<InkMark kind="circle">Approved v1</InkMark>);
+  assert.match(html, /<span[^>]*data-ink="circle"[^>]*class="[^"]*\bmx-\(--space-\d\)[^"]*\bmy-\(--space-\d\)/);
+  assert.doesNotMatch(renderToStaticMarkup(<InkMark kind="underline">x</InkMark>), /\bm[xy]-/, "the underline sits in running text: no margin");
 });
 
 const bp = {

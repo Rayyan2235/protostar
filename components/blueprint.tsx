@@ -111,7 +111,8 @@ export function BlueprintView({ blueprint: bp, audience, status, costInk = true,
           // The page's one ink mark: the number a reviewer signs off on.
           ? (() => {
               const figure = <span className="font-semibold"><Figure value={scope.estimate.monthlyDollars} format={formatDollars} /></span>;
-              return <>≈ {costInk ? <InkMark kind="circle">{figure}</InkMark> : figure}</>;
+              // K8.2: the "≈" sits inside the circle, so the stroke never crosses it.
+              return costInk ? <InkMark kind="circle">≈ {figure}</InkMark> : <>≈ {figure}</>;
             })()
           : "No list price on file for this model, so no estimate."}
       </span>
